@@ -29,6 +29,23 @@ export default function App() {
 
   const API_URL = "https://larpethon-devpost.onrender.com";
 
+  const parseResponse = async (res, fallbackError) => {
+    const text = await res.text();
+    let json = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      // Non-JSON response (e.g., HTML error page from cold start or proxy)
+    }
+    if (!res.ok) {
+      throw new Error(json?.error || `${fallbackError} (HTTP ${res.status}). Please try again.`);
+    }
+    if (!json) {
+      throw new Error("Server returned an unexpected non-JSON response. Please try again.");
+    }
+    return json;
+  };
+
   const uploadFile = async (file) => {
     setLoading(true);
     setError("");
@@ -38,11 +55,14 @@ export default function App() {
 
     try {
       const res = await fetch(`${API_URL}/api/analyze`, { method: "POST", body: formData });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Analysis failed");
+      const json = await parseResponse(res, "Analysis failed");
       setData(json);
     } catch (err) {
-      setError(err.message);
+      setError(
+        err.message === "Failed to fetch"
+          ? "Could not reach the backend API (it may be restarting or temporarily unavailable). Please try again in a few seconds."
+          : err.message
+      );
     } finally {
       setLoading(false);
     }
@@ -65,11 +85,14 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ session_id: data.session_id, question: q }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Query failed");
+      const json = await parseResponse(res, "Query failed");
       setQaHistory((prev) => [{ question: q, ...json }, ...prev]);
     } catch (err) {
-      setError(err.message);
+      setError(
+        err.message === "Failed to fetch"
+          ? "Could not reach the backend API (it may be restarting or temporarily unavailable). Please try again in a few seconds."
+          : err.message
+      );
     } finally {
       setQaLoading(false);
     }

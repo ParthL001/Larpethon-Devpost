@@ -1,10 +1,12 @@
 import io
 import json
 import os
+import time
 import uuid
 import pandas as pd
 from flask import Flask, request, jsonify, Response
 from flask_cors import CORS
+from werkzeug.exceptions import HTTPException
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -18,6 +20,48 @@ client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
 # In-memory session store for active datasets (keeps last 20 sessions)
 SESSIONS = {}
 
+def parse_gemini_json(text: str):
+    """Parse JSON from Gemini output, stripping optional markdown fences."""
+    if not text or not text.strip():
+        raise ValueError("Model returned an empty response.")
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.split("\n", 1)[-1]
+        if cleaned.endswith("```"):
+            cleaned = cleaned.rsplit("```", 1)[0]
+        cleaned = cleaned.strip()
+    return json.loads(cleaned)
+
+def call_gemini_json(prompt: str, max_attempts: int = 3):
+    """Call Gemini with short retries for transient errors or invalid JSON."""
+    last_error = None
+    for attempt in range(max_attempts):
+        try:
+            response = client.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=prompt,
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            )
+            return parse_gemini_json(response.text)
+        except Exception as e:
+            last_error = e
+            if attempt < max_attempts - 1:
+                time.sleep(0.5 * (attempt + 1))
+    raise last_error
+
+@app.errorhandler(HTTPException)
+def handle_http_exception(e):
+    return jsonify({"error": e.description or e.name}), e.code
+
+@app.errorhandler(Exception)
+def handle_unexpected_exception(e):
+    app.logger.exception("Unhandled error")
+    return jsonify({"error": f"Server error ({type(e).__name__}): {str(e)}"}), 500
+
+@app.route("/", methods=["GET"])
+def health_check():
+    return jsonify({"status": "ok", "service": "csv2ceo-api"})
+
 def clean_dataframe(df: pd.DataFrame):
     """Step 1: Deterministic Profiler & Cleaner with audit log."""
     logs = []
@@ -29,7 +73,7 @@ def clean_dataframe(df: pd.DataFrame):
         df = df.drop_duplicates()
         logs.append(f"Removed {dupes} duplicate rows.")
 
-    for col in df.select_dtypes(include=["object"]).columns:
+    for col in df.select_dtypes(include=["object", "string"]).columns:
         cleaned = df[col].astype(str).str.replace(r"[$,%]", "", regex=True).str.strip()
         converted = pd.to_numeric(cleaned, errors="coerce")
         if converted.notna().mean() > 0.7:
@@ -41,8 +85,12 @@ def clean_dataframe(df: pd.DataFrame):
         if nulls > 0:
             if pd.api.types.is_numeric_dtype(df[col]):
                 median_val = df[col].median()
-                df[col] = df[col].fillna(median_val)
-                logs.append(f"Imputed {nulls} missing values in '{col}' with median ({median_val:.2f}).")
+                if pd.notna(median_val):
+                    df[col] = df[col].fillna(median_val)
+                    logs.append(f"Imputed {nulls} missing values in '{col}' with median ({median_val:.2f}).")
+                else:
+                    df[col] = df[col].fillna(0)
+                    logs.append(f"Filled {nulls} missing values in all-empty numeric column '{col}' with 0.")
             else:
                 df[col] = df[col].fillna("Unknown")
                 logs.append(f"Filled {nulls} missing values in '{col}' with 'Unknown'.")
@@ -62,6 +110,9 @@ def analyze_csv():
         raw_df = pd.read_csv(io.StringIO(file.read().decode("utf-8", errors="ignore")))
     except Exception as e:
         return jsonify({"error": f"Failed to parse CSV: {str(e)}"}), 400
+
+    if raw_df.empty or len(raw_df.columns) == 0:
+        return jsonify({"error": "CSV file is empty or has no rows."}), 400
 
     df, cleaning_logs, initial_rows = clean_dataframe(raw_df)
     numeric_cols = df.select_dtypes(include="number").columns.tolist()
@@ -99,26 +150,34 @@ def analyze_csv():
     {json.dumps(profile, default=str)[:6000]}
     """
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config=types.GenerateContentConfig(response_mime_type="application/json"),
-    )
-    blueprint = json.loads(response.text)
+    try:
+        blueprint = call_gemini_json(prompt)
+    except Exception as e:
+        return jsonify({"error": f"AI analysis failed: {str(e)}"}), 502
 
     rendered_charts = []
+    allowed_aggs = {"sum", "mean", "count"}
     for chart in blueprint.get("charts", []):
-        x_col, y_col, agg = chart.get("x_col"), chart.get("y_col"), chart.get("agg", "sum")
-        if x_col in df.columns and y_col in df.columns:
+        x_col, y_col = chart.get("x_col"), chart.get("y_col")
+        agg = chart.get("agg", "sum")
+        if agg not in allowed_aggs:
+            agg = "sum"
+        if x_col not in df.columns or y_col not in df.columns or x_col == y_col:
+            continue
+        if agg in {"sum", "mean"} and not pd.api.types.is_numeric_dtype(df[y_col]):
+            continue
+        try:
             grouped = df.groupby(x_col, as_index=False)[y_col].agg(agg).head(12)
-            grouped[y_col] = grouped[y_col].round(2)
+            grouped[y_col] = pd.to_numeric(grouped[y_col], errors="coerce").fillna(0).round(2)
             rendered_charts.append({
-                "title": chart["title"],
+                "title": chart.get("title", f"{y_col} by {x_col}"),
                 "type": chart.get("type", "bar"),
                 "xKey": x_col,
                 "yKey": y_col,
                 "data": grouped.to_dict(orient="records"),
             })
+        except Exception:
+            continue
 
     return jsonify({
         "session_id": session_id,
@@ -166,12 +225,10 @@ def ask_data():
     Dataset: {json.dumps(context, default=str)[:12000]}
     """
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config=types.GenerateContentConfig(response_mime_type="application/json"),
-    )
-    return jsonify(json.loads(response.text))
+    try:
+        return jsonify(call_gemini_json(prompt))
+    except Exception as e:
+        return jsonify({"error": f"AI query failed: {str(e)}"}), 502
 
 @app.route("/api/download/<session_id>", methods=["GET"])
 def download_clean_csv(session_id):
