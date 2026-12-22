@@ -27,7 +27,7 @@ export default function App() {
   const [qaLoading, setQaLoading] = useState(false);
   const [qaHistory, setQaHistory] = useState([]);
 
-  const API_URL = import.meta.env.VITE_API_URL || "http://localhost:5000";
+  const API_URL = "https://larpethon-devpost.onrender.com";
 
   const uploadFile = async (file) => {
     setLoading(true);
